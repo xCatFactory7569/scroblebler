@@ -3,7 +3,7 @@ name: Build my patched app
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: ["**"]
     paths:
       - "Scroblebler/Utilities/MusicValidator.swift"
       - ".github/workflows/build-my-app.yml"
@@ -42,10 +42,12 @@ jobs:
       - name: Publish a release with the app attached
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          TAG="build-${{ github.run_number }}-${{ github.run_attempt }}"
+          SAFE_BRANCH="${BRANCH//\//-}"
+          TAG="build-${SAFE_BRANCH}-${{ github.run_number }}-${{ github.run_attempt }}"
           gh release create "$TAG" Scroblebler-patched.zip \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "Scroblebler patched build #${{ github.run_number }}" \
-            --notes "Automatic build of commit ${GITHUB_SHA::7} with extra trusted music players. Download Scroblebler-patched.zip below."
+            --title "Scroblebler patched build #${{ github.run_number }} (branch: ${BRANCH})" \
+            --notes "Automatic build of commit ${GITHUB_SHA::7} from branch ${BRANCH}. Download Scroblebler-patched.zip below."
