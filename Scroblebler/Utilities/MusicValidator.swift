@@ -25,6 +25,7 @@ actor MusicValidator {
         "com.coppertino.Vox",
         "io.foobar2000.player",
         "com.doppler-music.Doppler",
+        // --- Added for my fork ---
         "com.commonwealthrecordings.Vibe",
         "com.heartached.noctis",
         "vr.HiFidelity",
@@ -32,10 +33,7 @@ actor MusicValidator {
         "com.afalphy.sylvakru",
         "com.catnapgames.playermac",
         "com.cokesoft.mp3player",
-        "com.musopen.moonlight",
-        "com.zealsprince.rox",
         "org.cogx.cog",
-        
     ]
 
     // MARK: - Cache
@@ -55,11 +53,35 @@ actor MusicValidator {
         let isTrusted = sourceBundle.map { Self.trustedPlayers.contains($0) } ?? false
         if isTrusted { return true }
 
-        // 2. Has a known source but NOT trusted → deny
-        //    (browsers, Discord, Zoom, etc. — Web Scrobbler handles browser music)
-        if sourceBundle != nil {
-            Logger.info("MusicValidator: untrusted source '\(sourceBundle!)' — blocking \(artist) - \(track)", log: Logger.playback)
-            return false
+        // 2. Any other app macOS reports as Now Playing: allow it,
+        //    unless it is a known non-music app (browsers, chat, video, podcasts).
+        //    To block another app, add its bundle ID to the list below.
+        if let source = sourceBundle {
+            let blocked: Set<String> = [
+                "com.apple.Safari",
+                "com.google.Chrome",
+                "org.mozilla.firefox",
+                "com.microsoft.edgemac",
+                "com.brave.Browser",
+                "company.thebrowser.Browser",
+                "com.operasoftware.Opera",
+                "com.vivaldi.Vivaldi",
+                "com.kagi.kagimacOS",
+                "com.duckduckgo.macos.browser",
+                "us.zoom.xos",
+                "com.hnc.Discord",
+                "com.microsoft.teams2",
+                "com.tinyspeck.slackmacgap",
+                "com.apple.QuickTimePlayerX",
+                "com.apple.TV",
+                "com.colliderli.iina",
+                "com.apple.podcasts",
+            ]
+            if blocked.contains(source) {
+                Logger.info("MusicValidator: blocked source '\(source)' — \(artist) - \(track)", log: Logger.playback)
+                return false
+            }
+            return true
         }
 
         let key = cacheKey(artist: artist, track: track)
