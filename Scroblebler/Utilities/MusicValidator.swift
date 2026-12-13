@@ -34,6 +34,7 @@ actor MusicValidator {
         "com.cokesoft.mp3player",
         "com.musopen.moonlight",
         "com.zealsprince.rox",
+        "org.cogx.cog",
         
     ]
 
