@@ -2,6 +2,14 @@ name: Build my patched app
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Scroblebler/Utilities/MusicValidator.swift"
+      - ".github/workflows/build-my-app.yml"
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -25,8 +33,19 @@ jobs:
       - name: Zip the app
         run: ditto -c -k --keepParent build/Scroblebler.app Scroblebler-patched.zip
 
-      - name: Save the zip so it can be downloaded
+      - name: Keep a temporary copy (expires after a while)
         uses: actions/upload-artifact@v4
         with:
           name: Scroblebler-patched
           path: Scroblebler-patched.zip
+
+      - name: Publish a release with the app attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}-${{ github.run_attempt }}"
+          gh release create "$TAG" Scroblebler-patched.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Scroblebler patched build #${{ github.run_number }}" \
+            --notes "Automatic build of commit ${GITHUB_SHA::7} with extra trusted music players. Download Scroblebler-patched.zip below."
