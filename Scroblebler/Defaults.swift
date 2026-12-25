@@ -58,10 +58,21 @@ class Defaults: ObservableObject {
             migrateLegacyCredentials()
         }
 
+        resetHistoryBackfillOnce()
+
         // Migrate blacklist from UserDefaults to SQLite
         Task {
             await migrateBlacklistToSQLite()
         }
+    }
+
+    /// Versions up to 1.2.1 could mark the history import complete without importing everything,
+    /// so import it once more. Listens we already have are merged, not duplicated.
+    private func resetHistoryBackfillOnce() {
+        guard defaults.bool(forKey: "historyBackfillReset") == false else { return }
+
+        resetHistoryBackfill()
+        defaults.set(true, forKey: "historyBackfillReset")
     }
 
     private func migrateBlacklistToSQLite() async {
@@ -151,7 +162,14 @@ class Defaults: ObservableObject {
             serviceCredentials[index] = credentials
         } else {
             serviceCredentials.append(credentials)
+            // The new service's history is still to be imported.
+            resetHistoryBackfill()
         }
+    }
+
+    private func resetHistoryBackfill() {
+        historyBackfillComplete = false
+        historyBackfillLastSuccessAt = nil
     }
 
     func removeCredentials(for service: ScrobbleService) {
@@ -175,6 +193,8 @@ class Defaults: ObservableObject {
     func toggleService(_ service: ScrobbleService, enabled: Bool) {
         if let index = serviceCredentials.firstIndex(where: { $0.service == service }) {
             serviceCredentials[index].isEnabled = enabled
+            // An import may have completed without this service while it was off.
+            if enabled { resetHistoryBackfill() }
         }
     }
 

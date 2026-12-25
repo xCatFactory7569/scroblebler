@@ -66,6 +66,30 @@ class ScrobbleManager: ObservableObject {
         )
     }
 
+    /// Polls until the user approves the token in the browser, then saves the credentials.
+    /// Throws when the service refuses the token, or CancellationError when the task is cancelled.
+    func waitForAuthentication(service: ScrobbleService, token: String, pollInterval: UInt64 = 2_000_000_000) async throws -> ServiceCredentials {
+        while true {
+            try await Task.sleep(nanoseconds: pollInterval)
+            do {
+                let credentials = try await completeAuthentication(service: service, token: token)
+                try Task.checkCancellation()
+                await MainActor.run {
+                    Defaults.shared.addOrUpdateCredentials(credentials)
+                    if Defaults.shared.mainServicePreference == nil {
+                        Defaults.shared.mainServicePreference = service
+                    }
+                }
+                return credentials
+            } catch LastFmClient.Error.apiError(14, _) {
+                continue // Not approved yet
+            } catch {
+                try Task.checkCancellation() // A request cut short by cancelling is not a failure
+                throw error
+            }
+        }
+    }
+
     // MARK: - Web Client Setup (for Last.fm deletion)
 
     /// Setup Last.fm web client to enable scrobble deletion
@@ -510,6 +534,23 @@ class ScrobbleManager: ObservableObject {
             throw NSError(domain: "ScrobbleManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Service not found for \(service.displayName)"])
         }
         return try await serviceInstance.client.getRecentTracks(limit: limit, page: page)
+    }
+
+    /// Fetch one history page from each service, one after the other.
+    /// A service that refuses with error 33 (Last.fm, for API keys without Pro) is removed from
+    /// `services`, so the others still load and the next pages don't ask it again.
+    func fetchRecentTracks(services: inout [ServiceCredentials], limit: Int, page: Int) async throws -> [(service: ScrobbleService, tracks: [Track])] {
+        var pages: [(service: ScrobbleService, tracks: [Track])] = []
+        for service in services.map(\.service) {
+            do {
+                pages.append((service, try await fetchRecentTracks(service: service, limit: limit, page: page)))
+            } catch LastFmClient.Error.apiError(33, let message) {
+                Logger.error("\(service.displayName) refused to share the history: \(message)", log: Logger.sync)
+                services.removeAll { $0.service == service }
+                if services.isEmpty { throw LastFmClient.Error.apiError(33, message) }
+            }
+        }
+        return pages
     }
 
     func fetchRecentTracksByTimeRange(service: ScrobbleService, minTs: Int?, maxTs: Int?, limit: Int) async throws -> [Track]? {
