@@ -7,6 +7,7 @@ struct MainView: View {
     @ObservedObject private var listenStore = ListenStore.shared
     @State private var showProfileView = false
     @State private var loginService: ScrobbleService?
+    @State private var loginTask: Task<Void, Never>?
     @State private var tokenInput = ""
     @State private var passwordInput = ""
     @State private var showPasswordSheet = false
@@ -168,9 +169,9 @@ struct MainView: View {
         .animation(.spring(response: 0.5, dampingFraction: 0.75), value: showProfileView)
         .sheet(isPresented: Binding(
             get: { loginService != nil && loginService != .listenbrainz },
-            set: { if !$0 { loginService = nil } }
+            set: { if !$0 { cancelServiceLogin() } }
         )) {
-            WaitingLogin(status: $loginState, onCancel: { loginService = nil })
+            WaitingLogin(service: loginService ?? .lastfm, status: $loginState, onCancel: { cancelServiceLogin() })
         }
         .sheet(isPresented: Binding(
             get: { loginService == .listenbrainz },
@@ -226,6 +227,10 @@ struct MainView: View {
         }
         .onChange(of: defaults.mainServicePreference) { _ in
             loadRecentTracks()
+        }
+        .onChange(of: defaults.enabledServices) { _ in
+            backfillTask = nil
+            startHistoryBackfillIfNeeded()
         }
         .onChange(of: serviceManager.lastBackfilledTrack) { event in
             guard let event = event else { return }
@@ -418,7 +423,7 @@ struct MainView: View {
                         onLogin: {
                             loginService = service
                             loginState = .generatingToken
-                            Task { await doServiceLogin(service: service) }
+                            loginTask = Task { await doServiceLogin(service: service) }
                         },
                         onLogout: {
                             defaults.removeCredentials(for: service)
@@ -435,6 +440,8 @@ struct MainView: View {
                         } : nil
                     )
                 }
+
+                BlacklistedTracksView()
             }
             .padding(.horizontal)
             .padding(.top)
@@ -485,22 +492,25 @@ struct MainView: View {
                 return !hasRelease && !hasImageUrl
             }
             if needsArtworkRefresh {
-                _ = try? await importAndMergeHistoryPage(page: 1, limit: min(20, uiPageSize))
+                var services = defaults.enabledServices
+                _ = try? await importAndMergeHistoryPage(services: &services, page: 1, limit: min(20, uiPageSize))
                 try? await listenStore.refreshHistory(limit: uiPageSize)
             }
 
             let total = try await listenStore.countListens()
-            let startPage = backfillStartPage(totalListens: total)
             hasMoreTracks = total > historyTracks.count || isBackfillingHistory
-            startHistoryBackfillIfNeeded(startPage: startPage, limitPerPage: backfillPageSize)
+            startHistoryBackfillIfNeeded()
         } catch {
             Logger.error("Background artwork/backfill failed: \(error)", log: Logger.ui)
         }
     }
 
     @MainActor
-    private func startHistoryBackfillIfNeeded(startPage: Int, limitPerPage: Int) {
+    private func startHistoryBackfillIfNeeded() {
         guard !isBackfillingHistory else { return }
+
+        // Before the first login there is nothing to import, which must not count as complete.
+        guard !defaults.enabledServices.isEmpty else { return }
 
         // Only skip if we've truly exhausted all remote history pages.
         guard !defaults.historyBackfillComplete else { return }
@@ -512,35 +522,49 @@ struct MainView: View {
         defaults.historyBackfillLastAttemptAt = Date.nowISO8601()
         defaults.historyBackfillLastError = nil
         isBackfillingHistory = true
+        let services = defaults.enabledServices
         backfillTask = Task {
-            defer {
-                Task { @MainActor in
-                    self.isBackfillingHistory = false
-                }
-            }
-
             do {
-                try await backfillAllHistory(startPage: startPage, limitPerPage: limitPerPage)
-                defaults.historyBackfillLastSuccessAt = Date.nowISO8601()
+                let isComplete = try await backfillAllHistory(services: services, limitPerPage: backfillPageSize)
+                if services == defaults.enabledServices {
+                    defaults.historyBackfillComplete = isComplete
+                    defaults.historyBackfillLastSuccessAt = Date.nowISO8601()
+                }
                 defaults.historyBackfillLastError = nil
             } catch {
                 Logger.error("History backfill failed: \(error)", log: Logger.sync)
                 defaults.historyBackfillLastError = String(describing: error)
             }
+
+            isBackfillingHistory = false
+            if services != defaults.enabledServices {
+                // The user logged in or out meanwhile: run again for the current services.
+                backfillTask = nil
+                startHistoryBackfillIfNeeded()
+            }
         }
     }
 
-    /// Import+merge history from ALL enabled services, page-by-page, until we hit the beginning.
+    /// Import+merge history from `services`, page-by-page, until we hit the beginning.
     /// This runs in the background; the UI always reads from SQLite.
+    /// Returns whether every service was read to its end. False if Last.fm refused: its history
+    /// is still missing, so the next launch asks again.
     @MainActor
-    private func backfillAllHistory(startPage: Int, limitPerPage: Int) async throws {
+    private func backfillAllHistory(services: [ServiceCredentials], limitPerPage: Int) async throws -> Bool {
         // Always fetch page 1 first to initialize ListenBrainz pagination state (max_ts).
-        _ = try await importAndMergeHistoryPage(page: 1, limit: limitPerPage)
+        var services = services
+        let enabledCount = services.count
+        _ = try await importAndMergeHistoryPage(services: &services, page: 1, limit: limitPerPage)
 
-        var page = startPage
+        // Last.fm refused, and an earlier run already reached the end of the other services.
+        if services.count < enabledCount && defaults.historyBackfillLastSuccessAt != nil { return false }
+
+        // Always walk from the start: the number of local listens says nothing about which pages
+        // of each service were already imported. Listens we already have are merged, not duplicated.
+        var page = 2
 
         while true {
-            let fetchedCount = try await importAndMergeHistoryPage(page: page, limit: limitPerPage)
+            let fetchedCount = try await importAndMergeHistoryPage(services: &services, page: page, limit: limitPerPage)
 
             // During backfill, don't replace the user's visible list — just update hasMoreTracks.
             let total = try? await listenStore.countListens()
@@ -549,9 +573,7 @@ struct MainView: View {
             }
 
             if fetchedCount < limitPerPage {
-                // Truly exhausted all remote pages — mark complete.
-                defaults.historyBackfillComplete = true
-                break
+                return services.count == enabledCount
             }
 
             page += 1
@@ -561,12 +583,11 @@ struct MainView: View {
         }
     }
 
-    /// Fetch one history page from all enabled services, merge/dedup into SQLite, and return the
+    /// Fetch one history page from `services`, merge/dedup into SQLite, and return the
     /// maximum fetched count (pre-dedup) across services.
     @MainActor
-    private func importAndMergeHistoryPage(page: Int, limit: Int) async throws -> Int {
-        let enabledServices = defaults.enabledServices
-        guard !enabledServices.isEmpty else {
+    private func importAndMergeHistoryPage(services: inout [ServiceCredentials], page: Int, limit: Int) async throws -> Int {
+        guard !services.isEmpty else {
             Logger.debug("No enabled services; skipping history import", log: Logger.sync)
             return 0
         }
@@ -576,9 +597,7 @@ struct MainView: View {
 
         // Simple + predictable: fetch sequentially. (Avoids Swift 6 Sendable issues when capturing
         // non-Sendable ObservableObjects inside concurrent task groups.)
-        for credentials in enabledServices {
-            let service = credentials.service
-            let tracks = try await serviceManager.fetchRecentTracks(service: service, limit: limit, page: page)
+        for (service, tracks) in try await serviceManager.fetchRecentTracks(services: &services, limit: limit, page: page) {
             maxFetchedCount = max(maxFetchedCount, tracks.count)
 
             for track in tracks {
@@ -648,16 +667,10 @@ struct MainView: View {
                         }
                     }
 
-                    // Merge loved state with service-aware conflict resolution.
-                    // Some services (e.g. ListenBrainz recent listens) don't provide authoritative
-                    // loved state in history payloads, so a default `false` must not clobber local.
-                    let remoteService = listen.services.keys
-                        .compactMap(ScrobbleService.init(rawValue:))
-                        .first
-                    let mergedLoved = remoteService?.mergeLovedState(local: updated.loved, remote: listen.loved)
-                        ?? listen.loved
-                    if updated.loved != mergedLoved {
-                        updated.loved = mergedLoved
+                    // History payloads don't include the loved state, so a remote `false` only
+                    // means "unknown" and must not clear a local love.
+                    if listen.loved && !updated.loved {
+                        updated.loved = true
                         didChange = true
                     }
 
@@ -819,12 +832,6 @@ struct MainView: View {
         }
     }
 
-    private func backfillStartPage(totalListens: Int) -> Int {
-        // Pages are fetched in chunks of backfillPageSize.
-        // If we already have N listens locally, start backfill around where we'd expect older pages.
-        max(2, (totalListens / backfillPageSize) + 1)
-    }
-
     @MainActor
     private func startBackfillIfNeeded(totalListens: Int, dbOffset: Int) {
         guard !isBackfillingHistory else { return }
@@ -836,12 +843,11 @@ struct MainView: View {
             || totalListens - dbOffset < uiPageSize
         guard nearEdge else { return }
 
-        let startPage = backfillStartPage(totalListens: totalListens)
         Logger.info(
-            "Reached end of local history (total=\(totalListens), dbOffset=\(dbOffset)). Starting background backfill at page \(startPage)",
+            "Reached end of local history (total=\(totalListens), dbOffset=\(dbOffset)). Starting background backfill",
             log: Logger.sync
         )
-        startHistoryBackfillIfNeeded(startPage: startPage, limitPerPage: backfillPageSize)
+        startHistoryBackfillIfNeeded()
     }
 
     private func handleBackfillEvent(_ event: BackfillEvent) {
@@ -868,48 +874,30 @@ struct MainView: View {
         }
     }
 
+    private func cancelServiceLogin() {
+        loginTask?.cancel()
+        loginTask = nil
+        loginService = nil
+    }
+
     private func doServiceLogin(service: ScrobbleService) async {
         guard service != .listenbrainz else { return }
 
-        let token: String
-        let targetURL: URL
+        let credentials: ServiceCredentials
         do {
-            (token, targetURL) = try await serviceManager.authenticate(service: service)
+            let (token, targetURL) = try await serviceManager.authenticate(service: service)
             NSWorkspace.shared.open(targetURL)
+            await MainActor.run { loginState = .waitingForLogin }
+            credentials = try await serviceManager.waitForAuthentication(service: service, token: token)
+        } catch is CancellationError {
+            return
         } catch {
-            await MainActor.run { loginService = nil }
-            Logger.error("Error preparing \(service.displayName) authentication: \(error)", log: Logger.authentication)
+            Logger.error("Error during \(service.displayName) authentication: \(error)", log: Logger.authentication)
+            await MainActor.run { loginState = .failed(error.localizedDescription) }
             return
         }
 
-        await MainActor.run { loginState = .waitingForLogin }
-
-        var credentials: ServiceCredentials?
-        while loginService != nil {
-            guard ((try? await Task.sleep(nanoseconds: 2_000_000_000)) != nil) else { return }
-            do {
-                credentials = try await serviceManager.completeAuthentication(service: service, token: token)
-                break
-            } catch LastFmClient.Error.apiError(14, _) {
-                continue
-            } catch {
-                await MainActor.run { loginService = nil }
-                Logger.error("Error during \(service.displayName) authentication: \(error)", log: Logger.authentication)
-                return
-            }
-        }
-
-        guard loginService != nil, let credentials = credentials else { return }
-
-        await MainActor.run {
-            loginState = .finishingUp
-            defaults.addOrUpdateCredentials(credentials)
-
-            // Auto-set as main if no main service configured
-            if defaults.mainServicePreference == nil {
-                defaults.mainServicePreference = service
-            }
-        }
+        await MainActor.run { loginState = .finishingUp }
 
         // Show the popover when auth succeeds
         if let appDelegate = NSApplication.shared.delegate as? AppDelegate,
