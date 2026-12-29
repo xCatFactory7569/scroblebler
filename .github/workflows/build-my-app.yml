@@ -3,7 +3,7 @@ name: Build my patched app
 on:
   workflow_dispatch:
   push:
-    branches: ["**"]
+    branches: [main]
     paths:
       - "Scroblebler/Utilities/MusicValidator.swift"
       - ".github/workflows/build-my-app.yml"
