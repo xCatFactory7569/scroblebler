@@ -77,6 +77,7 @@ actor MusicValidator {
                 "com.apple.TV",
                 "com.colliderli.iina",
                 "com.apple.podcasts",
+                "app.zen-browser.zen",
             ]
             if blocked.contains(source) {
                 Logger.info("MusicValidator: blocked source '\(source)' — \(artist) - \(track)", log: Logger.playback)
